@@ -186,6 +186,20 @@ func resolveCgroupPathCRI(ctx context.Context, containerID string) (string, erro
 	}
 
 	cg := info.CgroupsPath
+
+	// Handle systemd cgroup format: "slice:prefix:name" -> filesystem path
+	// Example: "kubepods-burstable-podXXX.slice:cri-containerd:containerID"
+	// becomes: "/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podXXX.slice/cri-containerd-containerID.scope"
+	if strings.Contains(cg, ":") {
+		fullPath := convertSystemdCgroupPath(cg)
+		if fullPath != "" {
+			if _, err := os.Stat(fullPath); err == nil {
+				return fullPath, nil
+			}
+			logger.Debug("Converted systemd cgroup path not found", zap.String("path", fullPath))
+		}
+	}
+
 	if !strings.HasPrefix(cg, "/") {
 		cg = "/" + cg
 	}
@@ -206,6 +220,40 @@ func resolveCgroupPathCRI(ctx context.Context, containerID string) (string, erro
 		return cg, nil
 	}
 	return "", errors.New("podtrace: CRI cgroup path not found on filesystem")
+}
+
+// convertSystemdCgroupPath converts systemd cgroup notation to filesystem path
+// Input:  "kubepods-burstable-podXXX.slice:cri-containerd:containerID"
+// Output: "/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podXXX.slice/cri-containerd-containerID.scope"
+func convertSystemdCgroupPath(cgroupPath string) string {
+	parts := strings.Split(cgroupPath, ":")
+	if len(parts) != 3 {
+		return ""
+	}
+
+	podSlice := parts[0]    // kubepods-burstable-podXXX.slice
+	prefix := parts[1]      // cri-containerd
+	containerID := parts[2] // container ID
+
+	// Build the scope name
+	scopeName := prefix + "-" + containerID + ".scope"
+
+	// Determine the QoS class from the pod slice name
+	var qosSlice string
+	if strings.Contains(podSlice, "besteffort") {
+		qosSlice = "kubepods-besteffort.slice"
+	} else if strings.Contains(podSlice, "burstable") {
+		qosSlice = "kubepods-burstable.slice"
+	} else {
+		// Guaranteed pods are directly under kubepods.slice
+		qosSlice = ""
+	}
+
+	// Build the full path
+	if qosSlice != "" {
+		return filepath.Join(config.CgroupBasePath, "kubepods.slice", qosSlice, podSlice, scopeName)
+	}
+	return filepath.Join(config.CgroupBasePath, "kubepods.slice", podSlice, scopeName)
 }
 
 type PodInfo struct {
